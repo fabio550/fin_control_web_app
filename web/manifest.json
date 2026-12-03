@@ -1,11 +1,11 @@
 {
-    "name": "fin_control_web_app",
-    "short_name": "fin_control_web_app",
+    "name": "Fin Control",
+    "short_name": "Fin Control",
     "start_url": ".",
     "display": "standalone",
-    "background_color": "#0175C2",
-    "theme_color": "#0175C2",
-    "description": "A new Flutter project.",
+    "background_color": "#123b35",
+    "theme_color": "#123b35",
+    "description": "Controle financeiro pessoal simples e organizado.",
     "orientation": "portrait-primary",
     "prefer_related_applications": false,
     "icons": [

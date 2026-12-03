@@ -29,6 +29,7 @@ migrate_working_dir/
 .dart_tool/
 .flutter-plugins-dependencies
 .pub-cache/
+.flutter_sdk/
 .pub/
 /build/
 /coverage/
@@ -46,3 +47,12 @@ app.*.map.json
 
 # Widget Preview related
 .widget_preview/
+
+# Local OCR backend
+backend/.venv/
+backend/.tessdata/
+backend/.env
+**/__pycache__/
+
+# Local reference memory (contains confirmed import details)
+backend/.data/

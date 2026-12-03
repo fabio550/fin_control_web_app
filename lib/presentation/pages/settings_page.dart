@@ -12,8 +12,6 @@ class SettingsPage extends StatelessWidget {
         style: Theme.of(context).textTheme.headlineMedium
             ?.copyWith(fontWeight: FontWeight.bold),
       ),
-      const SizedBox(height: 8),
-      const Text('As preferências do aplicativo serão disponibilizadas aqui.'),
     ],
   );
 }

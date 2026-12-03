@@ -1,0 +1,444 @@
+// ==========================================
+// ARQUITETURA DE BANCO DE DADOS - APP FINANÇAS (v2)
+// ==========================================
+// Convenções:
+// - Valores monetários: inteiro em CENTAVOS (*_cents, bigint). Funciona igual em SQLite e Postgres.
+// - amount_cents é SEMPRE positivo; o sentido vem de `type`.
+// - Datas de negócio em `date`; instantes (criação, postagem) em `timestamp` (UTC).
+// - Todas as tabelas de dados do usuário têm user_id (se for 100% self-hosted/pessoal, pode remover).
+// - Soft delete (deleted_at) nas tabelas principais.
+
+Table users {
+  id integer [primary key, increment]
+  name varchar [not null]
+  email varchar [not null, unique]
+  created_at timestamp [not null, default: `now()`]
+}
+
+Table accounts {
+  id integer [primary key, increment]
+  user_id integer [not null]
+  name varchar [not null]          // Ex: "C6 Conta Corrente", "C6 Mastercard"
+  bank_code varchar(3)             // Código COMPE, quando disponível na BrasilAPI
+  bank_ispb varchar(8)             // Identificador da instituição na BrasilAPI
+  bank_name varchar                // Nome oficial da instituição
+  bank_logo_url varchar            // Logo PNG indicado pelo catálogo da BrasilAPI
+  bank_logo_asset varchar          // Logo local para os bancos destacados
+  type varchar [not null]          // "checking", "credit_card", "cash", "investment"
+  initial_balance_cents bigint [not null, default: 0]
+  currency varchar(3) [not null, default: 'BRL']
+  is_archived boolean [not null, default: false]
+  is_emergency_reserve boolean [not null, default: false] // Reserva de emergência designada (§17.4 caso 11)
+  tracking_start_date date        // Data a partir da qual os lançamentos estão completos (§12.7)
+  created_at timestamp [not null, default: `now()`]
+  updated_at timestamp [not null, default: `now()`]
+  deleted_at timestamp
+}
+
+// Detalhes exclusivos de cartão de crédito (1:1 com accounts do tipo credit_card)
+Table credit_card_details {
+  account_id integer [primary key]
+  closing_day integer [not null]
+  due_day integer [not null]
+  credit_limit_cents bigint
+  tracking_start_date date        // Data a partir da qual os lançamentos estão completos (§12.7)
+}
+
+Table invoices {
+  id integer [primary key, increment]
+  user_id integer [not null]
+  account_id integer [not null]
+  reference_month varchar [not null] // Ex: "2026-11"
+  closing_date date [not null]
+  due_date date [not null]
+  // CACHE: recalculado a partir das transações da fatura (rotina de recálculo).
+  total_cents bigint [not null, default: 0]
+  // Pagamento real da fatura (transfer conta corrente -> cartão). Dá lastro ao "paid".
+  payment_transaction_id integer
+  // "open", "closed", "paid" — "closed" pode ser derivado de closing_date; "paid" de payment_transaction_id
+  status varchar [not null, default: 'open']
+  created_at timestamp [not null, default: `now()`]
+  updated_at timestamp [not null, default: `now()`]
+
+  indexes {
+    (account_id, reference_month) [unique]
+  }
+}
+
+Table counterparties {
+  id integer [primary key, increment]
+  user_id integer [not null]
+  name varchar [not null]          // Nome canônico. Ex: "João Silva", "Supermercado Dia", "Amazon"
+  logo_url varchar
+  default_category_id integer      // Categoria sugerida ao identificar a pessoa ou estabelecimento
+  created_at timestamp [not null, default: `now()`]
+  deleted_at timestamp
+}
+
+// Nomes variantes da mesma pessoa ou estabelecimento (ex: "AMAZON*MKTPLC", "AMZN Mktp BR")
+Table counterparty_aliases {
+  id integer [primary key, increment]
+  counterparty_id integer [not null]
+  alias varchar [not null]
+
+  indexes {
+    (counterparty_id, alias) [unique]
+    alias
+  }
+}
+
+Table categories {
+  id integer [primary key, increment]
+  user_id integer [not null]
+  name varchar [not null]          // Ex: "Alimentação", "Supermercado"
+  parent_id integer                // Auto-relação para subcategorias
+  type varchar [not null]          // "expense", "income"
+  color_hex varchar
+  icon varchar
+  created_at timestamp [not null, default: `now()`]
+  deleted_at timestamp
+}
+
+Table tags {
+  id integer [primary key, increment]
+  user_id integer [not null]
+  name varchar [not null]          // Ex: "#ferias", "#reembolsavel"
+  color_hex varchar
+
+  indexes {
+    (user_id, name) [unique]
+  }
+}
+
+// Regras de categorização automática (determinísticas, antes de chamar IA)
+Table categorization_rules {
+  id integer [primary key, increment]
+  user_id integer [not null]
+  match_type varchar [not null]    // "contains", "starts_with", "regex", "counterparty"
+  pattern varchar [not null]       // Padrão aplicado em description/counterparty
+  counterparty_id integer
+  category_id integer [not null]
+  priority integer [not null, default: 100] // Menor = avalia primeiro
+  is_active boolean [not null, default: true]
+  created_at timestamp [not null, default: `now()`]
+}
+
+// Cada arquivo importado (PDF, foto). Permite rastrear origem e evitar reimportação.
+Table import_batches {
+  id integer [primary key, increment]
+  user_id integer [not null]
+  account_id integer
+  source_origin varchar [not null] // "pdf_statement", "receipt_photo"
+  file_name varchar
+  file_hash varchar [not null]     // SHA-256 do arquivo
+  imported_at timestamp [not null, default: `now()`]
+
+  indexes {
+    (user_id, file_hash) [unique]
+  }
+}
+
+Table transactions {
+  id integer [primary key, increment]
+  user_id integer [not null]
+  date date [not null]             // Data da compra/movimentação (competência de análise)
+  posted_at timestamp              // Instante em que lançou na conta (opcional)
+  description varchar [not null]
+  amount_cents bigint [not null]   // Sempre positivo
+  // "expense", "income", "transfer_out", "transfer_in"
+  type varchar [not null]
+  account_id integer [not null]
+  source_account_id integer       // Origem da receita; em transferências, origem da entrada
+  destination_account_id integer  // Destino da transferência de saída
+  status varchar [not null, default: 'confirmed'] // "confirmed" ou "pending"
+  category_id integer
+  counterparty_name varchar           // Texto revisado na importação; não cria cadastro automaticamente
+  payment_method varchar          // Pix, TED, boleto, cartão etc.
+  product_name varchar            // Produto identificado, quando aplicável
+  counterparty_id integer
+  invoice_id integer               // Se for compra no cartão de crédito
+  refund_of_transaction_id integer // Estorno: aponta a compra original (§17.4 caso 4)
+
+  // Transferências: duas linhas (transfer_out + transfer_in) com o mesmo transfer_group_id
+  transfer_group_id varchar
+  // Compra parcelada: cada parcela é uma linha, ligada pelo purchase_group_id
+  purchase_group_id varchar
+  installment_number integer       // Ex: 3
+  installment_total integer        // Ex: 10
+  is_continued_service boolean [not null, default: false] // Serviço continuado (§17.4 caso 7a)
+  is_atypical_override boolean       // Override de atipicidade (§19.1): null=automático; true=atípica; false=não atípica
+
+  recurring_id integer             // Se foi gerada por uma recorrência
+
+  // Importação e deduplicação
+  source_origin varchar [not null, default: 'manual'] // "manual", "pdf_statement", "receipt_photo"
+  import_batch_id integer
+  external_id varchar              // ID do banco ou hash (data+valor+descrição normalizada)
+  source_description text         // Descrição original preservada para deduplicação
+  raw_text_source text             // Texto bruto para auditoria/debug da IA
+
+  created_at timestamp [not null, default: `now()`]
+  updated_at timestamp [not null, default: `now()`]
+  deleted_at timestamp
+
+  indexes {
+    (account_id, date)
+    (category_id, date)
+    counterparty_id
+    invoice_id
+    transfer_group_id
+    purchase_group_id
+    (account_id, external_id) [unique, note: 'Deduplica reimportações; external_id nulo não conflita']
+  }
+}
+
+Table transaction_tags {
+  transaction_id integer [not null]
+  tag_id integer [not null]
+
+  indexes {
+    (transaction_id, tag_id) [pk]
+  }
+}
+
+Table loan_contracts {
+  id integer [primary key, increment]
+  user_id integer [not null]
+  account_id integer [not null]    // Conta onde o dinheiro do empréstimo caiu
+  name varchar [not null]          // Ex: "Empréstimo Pessoal C6"
+  bank_name varchar                // Banco credor (instituição financeira)
+  total_amount_cents bigint [not null]
+  total_installments integer [not null]
+  interest_rate decimal(9,6)       // Taxa de juros
+  interest_type varchar            // "monthly", "yearly"
+  start_date date [not null]
+  type varchar [not null]          // "personal_loan", "car_financing", etc.
+  status varchar [not null, default: 'active'] // "active", "paid_off", "renegotiated"
+  tracking_start_date date        // Data a partir da qual os lançamentos estão completos (§12.7)
+  created_at timestamp [not null, default: `now()`]
+  deleted_at timestamp
+}
+
+Table loan_installments {
+  id integer [primary key, increment]
+  loan_id integer [not null]
+  installment_number integer [not null] // Ex: 5 de 24
+  due_date date [not null]
+  total_amount_cents bigint [not null]
+  principal_amount_cents bigint [not null] // Amortização (abate da dívida)
+  interest_amount_cents bigint [not null]  // Juros da parcela
+  fees_amount_cents bigint [not null, default: 0] // Encargos/tarifas da parcela (§12.3)
+  origem varchar(16) [not null, default: 'informado'] // "informado" | "calculado" (§12.3)
+  status varchar [not null, default: 'pending'] // "pending", "paid", "overdue"
+  transaction_id integer                // Elo com a movimentação real quando paga
+
+  indexes {
+    (loan_id, due_date)
+    (loan_id, installment_number) [unique]
+  }
+}
+
+Table products {
+  id integer [primary key, increment]
+  user_id integer [not null]
+  name varchar [not null]          // Nome padronizado (ex: "Leite Integral 1L")
+  brand varchar                    // Ex: "Parmalat"
+  category_id integer              // Categoria padrão do produto
+  unit_of_measure varchar          // "un", "kg", "L", "ml", "g"
+  barcode varchar                  // Código de barras (EAN/GTIN)
+  deleted_at timestamp
+}
+
+Table transaction_items {
+  id integer [primary key, increment]
+  transaction_id integer [not null]
+  product_id integer               // Nullable: preenchido depois por matching
+  category_id integer              // Subcategoria específica do item na compra
+  raw_description varchar [not null] // Texto original que veio na nota fiscal
+  quantity decimal(12,3) [not null, default: 1]
+  unit_price_cents bigint [not null]
+  total_price_cents bigint [not null]
+  // Regra de aplicação (não do schema): SUM(total_price_cents) dos itens deve bater com transactions.amount_cents
+
+  indexes {
+    transaction_id
+    product_id
+  }
+}
+
+Table budgets {
+  id integer [primary key, increment]
+  user_id integer [not null]
+  category_id integer [not null]
+  amount_limit_cents bigint [not null]
+  period_type varchar [not null]   // "monthly", "yearly"
+  period_start date [not null]     // Ex: 2026-11-01
+  include_subcategories boolean [not null, default: true] // Orçamento do pai agrega as filhas
+  alert_threshold_percent integer [not null, default: 80] // Alerta ao atingir 80%
+
+  indexes {
+    (category_id, period_type, period_start) [unique]
+  }
+}
+
+Table recurring_transactions {
+  id integer [primary key, increment]
+  user_id integer [not null]
+  account_id integer [not null]
+  category_id integer [not null]
+  counterparty_id integer
+  description varchar [not null]
+  amount_cents bigint [not null]
+  type varchar [not null]          // "expense", "income"
+  frequency varchar [not null]     // "monthly", "weekly", "yearly"
+  next_due_date date [not null]
+  end_date date
+  is_active boolean [not null, default: true]
+  deleted_at timestamp
+}
+
+Table installment_purchases {
+  id integer [primary key, increment]
+  user_id integer [not null]
+  description varchar [not null]
+  payer_name varchar [not null]   // Pessoa a reembolsar; não cria cartão ou conta
+  category_id integer [not null]
+  purchase_date date [not null]
+  total_amount_cents bigint [not null]
+  total_installments integer [not null]
+  projection_group varchar       // Ex.: "atacadao" para filtro no Painel
+  created_at timestamp [not null, default: `now()`]
+  deleted_at timestamp
+}
+
+Table purchase_installments {
+  id integer [primary key, increment]
+  purchase_id integer [not null]
+  installment_number integer [not null]
+  due_date date [not null]
+  amount_cents bigint [not null]
+  status varchar [not null, default: 'pending'] // pending, historical_paid, paid
+  transaction_id integer
+  deleted_at timestamp
+
+  indexes {
+    (purchase_id, installment_number) [unique]
+  }
+}
+
+// Regras de alerta (§5.6): definição separada das ocorrências detectadas.
+Table alert_rules {
+  id integer [primary key, increment]
+  user_id integer [not null]
+  type varchar [not null]          // Ex: "saldo_projetado_negativo"
+  severity varchar [not null, default: 'warning'] // info, warning, error
+  threshold_cents bigint
+  threshold_percent integer
+  scope varchar                    // Escopo opcional (ex: id de categoria)
+  enabled boolean [not null, default: true]
+  created_at timestamp [not null, default: `now()`]
+  updated_at timestamp [not null, default: `now()`]
+}
+
+// Ocorrência de alerta (§5.6): evento detectado pelo avaliador centralizado.
+Table alert_occurrences {
+  id integer [primary key, increment]
+  user_id integer [not null]
+  rule_type varchar [not null]     // Tipo da regra que disparou
+  severity varchar [not null]      // info, warning, error
+  entity_type varchar
+  entity_id integer
+  message text
+  evidence text                    // JSON com a evidência (valores)
+  status varchar [not null, default: 'open'] // open, resolved, dismissed
+  detected_at date [not null]
+  resolved_at date
+}
+
+// Avaliação datada de ativo não monetário ou investimento (§8, §18.3).
+// É dado de origem (não snapshot de saldo): fonte + data de referência.
+Table asset_valuation {
+  id integer [primary key, increment]
+  user_id integer [not null]
+  account_id integer               // Conta de investimento avaliada (quando aplicável)
+  name varchar [not null]          // Nome do ativo (ex: "HB20 2022", "Apartamento Centro")
+  asset_type varchar [not null]    // "investment", "vehicle", "real_estate", "other"
+  reference_date date [not null]   // Data de referência da avaliação (fotografia)
+  value_cents bigint [not null]    // Valor avaliado na data de referência
+  source varchar [not null]        // Fonte: "usuario", "fipe", "corretora", "mercado"
+  created_at timestamp [not null, default: `now()`]
+  updated_at timestamp [not null, default: `now()`]
+  deleted_at timestamp
+
+  indexes {
+    (account_id, reference_date)
+    (user_id, asset_type)
+  }
+}
+
+// ==========================================
+// RELACIONAMENTOS (FOREIGN KEYS)
+// ==========================================
+
+Ref: accounts.user_id > users.id
+Ref: installment_purchases.category_id > categories.id
+Ref: purchase_installments.purchase_id > installment_purchases.id [delete: cascade]
+Ref: purchase_installments.transaction_id > transactions.id [delete: set null]
+Ref: credit_card_details.account_id - accounts.id [delete: cascade]
+
+Ref: invoices.user_id > users.id
+Ref: invoices.account_id > accounts.id [delete: cascade]
+Ref: invoices.payment_transaction_id > transactions.id [delete: set null]
+
+Ref: counterparties.user_id > users.id
+Ref: counterparties.default_category_id > categories.id [delete: set null]
+Ref: counterparty_aliases.counterparty_id > counterparties.id [delete: cascade]
+
+Ref: categories.user_id > users.id
+Ref: categories.parent_id > categories.id [delete: cascade]
+
+Ref: tags.user_id > users.id
+
+Ref: categorization_rules.user_id > users.id
+Ref: categorization_rules.counterparty_id > counterparties.id [delete: cascade]
+Ref: categorization_rules.category_id > categories.id [delete: cascade]
+
+Ref: import_batches.user_id > users.id
+Ref: import_batches.account_id > accounts.id [delete: set null]
+
+Ref: transactions.user_id > users.id
+Ref: transactions.account_id > accounts.id
+Ref: transactions.source_account_id > accounts.id
+Ref: transactions.destination_account_id > accounts.id
+Ref: transactions.category_id > categories.id [delete: set null]
+Ref: transactions.counterparty_id > counterparties.id [delete: set null]
+Ref: transactions.invoice_id > invoices.id [delete: set null]
+Ref: transactions.recurring_id > recurring_transactions.id [delete: set null]
+Ref: transactions.import_batch_id > import_batches.id [delete: set null]
+
+Ref: transaction_tags.transaction_id > transactions.id [delete: cascade]
+Ref: transaction_tags.tag_id > tags.id [delete: cascade]
+
+Ref: loan_contracts.user_id > users.id
+Ref: loan_contracts.account_id > accounts.id
+
+Ref: loan_installments.loan_id > loan_contracts.id [delete: cascade]
+Ref: loan_installments.transaction_id > transactions.id [delete: set null]
+
+Ref: products.user_id > users.id
+Ref: products.category_id > categories.id [delete: set null]
+
+Ref: transaction_items.transaction_id > transactions.id [delete: cascade]
+Ref: transaction_items.product_id > products.id [delete: set null]
+Ref: transaction_items.category_id > categories.id [delete: set null]
+
+Ref: budgets.user_id > users.id
+Ref: budgets.category_id > categories.id
+
+Ref: asset_valuation.user_id > users.id
+Ref: asset_valuation.account_id > accounts.id [delete: set null]
+
+Ref: recurring_transactions.user_id > users.id
+Ref: recurring_transactions.account_id > accounts.id
+Ref: recurring_transactions.category_id > categories.id
+Ref: recurring_transactions.counterparty_id > counterparties.id [delete: set null]
